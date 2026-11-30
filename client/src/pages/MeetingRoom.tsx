@@ -62,11 +62,15 @@ interface PeerMediaState {
 function RemoteVideoTile({
     peer,
     stream,
-    mediaState
+    mediaState,
+    iceState,
+    onRetryConnection
 }: {
     peer: { socketId: string; user: any };
     stream?: MediaStream;
     mediaState?: PeerMediaState;
+    iceState?: RTCIceConnectionState | string;
+    onRetryConnection?: (socketId: string) => void;
 }) {
     const videoRef = useRef<HTMLVideoElement>(null);
     const audioRef = useRef<HTMLAudioElement>(null);
@@ -83,6 +87,21 @@ function RemoteVideoTile({
             if (audioRef.current) audioRef.current.srcObject = null;
             return;
         }
+
+        const attemptPlayAudio = (aTracks: MediaStreamTrack[], forcePlay = false) => {
+            if (!audioRef.current) return;
+            audioRef.current.muted = false;
+            audioRef.current.volume = 1;
+            if (aTracks.length > 0 && (forcePlay || audioRef.current.paused)) {
+                audioRef.current.play().then(() => {
+                    setAudioBlocked(false);
+                }).catch((err) => {
+                    if (err.name === "NotAllowedError") {
+                        setAudioBlocked(true);
+                    }
+                });
+            }
+        };
 
         const updateMediaState = () => {
             const vTracks = stream.getVideoTracks();
@@ -107,19 +126,12 @@ function RemoteVideoTile({
             // 2. Sync Audio Element (only update srcObject when audio track IDs actually change so video updates don't glitch audio)
             if (audioRef.current) {
                 const audioTrackIds = aTracks.map((t) => t.id).sort().join(",");
-                if (audioTrackIds !== lastAudioTrackIdsRef.current) {
+                const audioTracksChanged = audioTrackIds !== lastAudioTrackIdsRef.current;
+                if (audioTracksChanged) {
                     lastAudioTrackIdsRef.current = audioTrackIds;
                     audioRef.current.srcObject = aTracks.length > 0 ? new MediaStream(aTracks) : null;
                 }
-                if (aTracks.length > 0 && aTracks.some((t) => t.enabled) && audioRef.current.paused) {
-                    audioRef.current.play().then(() => {
-                        setAudioBlocked(false);
-                    }).catch((err) => {
-                        if (err.name === "NotAllowedError") {
-                            setAudioBlocked(true);
-                        }
-                    });
-                }
+                attemptPlayAudio(aTracks, audioTracksChanged);
             }
         };
 
@@ -214,16 +226,33 @@ function RemoteVideoTile({
 
             {/* Avatar placeholder shown when video is inactive, camera is off, or stream is connecting */}
             {!isVideoVisible && (
-                <div className="text-center space-y-2 relative z-0">
+                <div className="text-center space-y-2 relative z-0 px-4">
                     <div className="w-16 h-16 rounded-full bg-violet-600/10 border border-violet-500/20 text-violet-400 font-extrabold text-lg flex items-center justify-center mx-auto">
                         {peer.user?.fullName?.charAt(0).toUpperCase() || "P"}
                     </div>
                     <span className="text-xs text-neutral-400 block">{peer.user?.fullName || "Peer"}</span>
                     <span className="text-[10px] text-neutral-500 block">
-                        {isRemoteCamExplicitlyOff
+                        {iceState === "failed"
+                            ? "P2P blocked by network/NAT (TURN relay may be needed)"
+                            : isRemoteCamExplicitlyOff
                             ? "Camera off"
-                            : (stream ? (stream.getVideoTracks().length > 0 ? "Video loading..." : "Audio only") : "Connecting...")}
+                            : stream
+                            ? stream.getVideoTracks().length > 0
+                                ? "Video loading..."
+                                : "Audio only"
+                            : iceState === "connected" || iceState === "completed"
+                            ? "Connected (No camera/mic)"
+                            : "Connecting P2P..."}
                     </span>
+                    {iceState === "failed" && onRetryConnection && (
+                        <button
+                            type="button"
+                            onClick={() => onRetryConnection(peer.socketId)}
+                            className="mt-1 px-3 py-1 rounded-full bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/30 text-[10px] font-semibold text-violet-300 cursor-pointer transition-all"
+                        >
+                            Retry Connection
+                        </button>
+                    )}
                 </div>
             )}
 
@@ -289,6 +318,7 @@ export default function MeetingRoom() {
     const whisperTimeoutRef = useRef<any>(null);
     const isInMeetingRef = useRef<boolean>(false);
     const micEnabledRef = useRef<boolean>(true);
+    const camEnabledRef = useRef<boolean>(true);
 
     // Media stream references
     const lobbyVideoRef = useRef<HTMLVideoElement>(null);
@@ -302,8 +332,11 @@ export default function MeetingRoom() {
     const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
     const iceRestartTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
     const lastIceRestartRef = useRef<Map<string, number>>(new Map());
+    const iceConfigRef = useRef<RTCConfiguration>(ICE_SERVERS);
+    const iceConfigFetchedRef = useRef<boolean>(false);
     const [peers, setPeers] = useState<{ socketId: string; user: any }[]>([]);
     const [peerMediaStates, setPeerMediaStates] = useState<{ [socketId: string]: PeerMediaState }>({});
+    const [peerIceStates, setPeerIceStates] = useState<{ [socketId: string]: string }>({});
     const [remoteStreams, setRemoteStreams] = useState<{ [socketId: string]: MediaStream }>({});
     const cleanupMeetingRef = useRef<() => void>(() => {});
     const isStartingCameraRef = useRef<Promise<MediaStream | null> | null>(null);
@@ -316,6 +349,28 @@ export default function MeetingRoom() {
     useEffect(() => {
         micEnabledRef.current = micEnabled;
     }, [micEnabled]);
+
+    useEffect(() => {
+        camEnabledRef.current = camEnabled;
+    }, [camEnabled]);
+
+    // Fetch ICE/TURN configuration from backend once (fast 2s timeout, falls back to static STUN/TURN)
+    const getIceConfiguration = async (): Promise<RTCConfiguration> => {
+        if (iceConfigFetchedRef.current) return iceConfigRef.current;
+        try {
+            const res = await api.get("/ice-servers", { timeout: 2000 });
+            if (Array.isArray(res.data?.iceServers) && res.data.iceServers.length > 0) {
+                iceConfigRef.current = {
+                    iceServers: res.data.iceServers,
+                    iceCandidatePoolSize: 0
+                };
+                iceConfigFetchedRef.current = true;
+            }
+        } catch (err) {
+            // Fall back silently to static ICE_SERVERS
+        }
+        return iceConfigRef.current;
+    };
 
     // 1. Camera & Microphone Initialization (Safe, idempotent, and concurrency-locked)
     const startCamera = async (): Promise<MediaStream | null> => {
@@ -365,11 +420,12 @@ export default function MeetingRoom() {
                 setLocalStream(stream);
 
                 const hasVideo = stream.getVideoTracks().length > 0 && stream.getVideoTracks()[0].enabled;
+                camEnabledRef.current = hasVideo;
                 setCamEnabled(hasVideo);
 
                 const hasAudio = stream.getAudioTracks().length > 0 && stream.getAudioTracks()[0].enabled;
-                setMicEnabled(hasAudio);
                 micEnabledRef.current = hasAudio;
+                setMicEnabled(hasAudio);
 
                 if (lobbyVideoRef.current) {
                     lobbyVideoRef.current.srcObject = stream;
@@ -380,18 +436,22 @@ export default function MeetingRoom() {
                     localVideoRef.current.play().catch(() => {});
                 }
 
-                // Attach/replace tracks on any active peer connections
-                peersRef.current.forEach((pc) => {
-                    attachLocalTracks(pc);
-                });
+                // Attach/replace tracks on any active peer connections and renegotiate if new tracks were added
+                for (const [peerSocketId, pc] of peersRef.current.entries()) {
+                    const needsRenegotiation = await attachLocalTracks(pc);
+                    if (needsRenegotiation) {
+                        await renegotiatePeer(peerSocketId);
+                    }
+                }
 
                 return stream;
             } catch (err: any) {
                 console.error("Camera access failed completely:", err);
                 toast.error("Could not access camera/mic. Please check browser permissions.");
+                camEnabledRef.current = false;
+                micEnabledRef.current = false;
                 setCamEnabled(false);
                 setMicEnabled(false);
-                micEnabledRef.current = false;
                 return null;
             } finally {
                 isStartingCameraRef.current = null;
@@ -510,7 +570,7 @@ export default function MeetingRoom() {
 
     // Helper: Attach local tracks to a peer connection (matches transceivers or adds track)
     // Returns true if SDP renegotiation is needed (new track added or direction changed to sendrecv)
-    const attachLocalTracks = (pc: RTCPeerConnection): boolean => {
+    const attachLocalTracks = async (pc: RTCPeerConnection): Promise<boolean> => {
         if (!localStreamRef.current) return false;
 
         let needsRenegotiation = false;
@@ -530,7 +590,14 @@ export default function MeetingRoom() {
                     needsRenegotiation = true;
                 }
                 if (matchedTransceiver.sender.track !== track) {
-                    matchedTransceiver.sender.replaceTrack(track).catch(console.warn);
+                    await matchedTransceiver.sender.replaceTrack(track).catch(console.warn);
+                }
+                if (typeof matchedTransceiver.sender.setStreams === "function") {
+                    try {
+                        matchedTransceiver.sender.setStreams(localStreamRef.current);
+                    } catch (err) {
+                        // Ignore if browser rejects setStreams on an active sender
+                    }
                 }
             } else {
                 try {
@@ -585,7 +652,7 @@ export default function MeetingRoom() {
             setLocalStream(combined);
 
             for (const [peerSocketId, pc] of peersRef.current.entries()) {
-                const needsRenegotiation = attachLocalTracks(pc);
+                const needsRenegotiation = await attachLocalTracks(pc);
                 if (needsRenegotiation) {
                     await renegotiatePeer(peerSocketId);
                 }
@@ -610,7 +677,7 @@ export default function MeetingRoom() {
 
         console.log(`🔄 Restarting ICE negotiation for peer ${peerSocketId}...`);
         try {
-            attachLocalTracks(pc);
+            await attachLocalTracks(pc);
             const offer = await pc.createOffer({ iceRestart: true });
             await pc.setLocalDescription(offer);
             socket.emit("sending-signal", {
@@ -625,17 +692,18 @@ export default function MeetingRoom() {
     };
 
     // Helper: Create an RTCPeerConnection for a target peer
-    const createPeerConnection = (targetSocketId: string, preAttachTracks = true) => {
+    const createPeerConnection = async (targetSocketId: string, preAttachTracks = true) => {
         if (peersRef.current.has(targetSocketId)) {
             return peersRef.current.get(targetSocketId)!;
         }
 
-        const pc = new RTCPeerConnection(ICE_SERVERS);
+        const iceConfig = await getIceConfiguration();
+        const pc = new RTCPeerConnection(iceConfig);
         peersRef.current.set(targetSocketId, pc);
 
         // Pre-attach local tracks for callers so offer contains both m=audio and m=video lines
         if (preAttachTracks) {
-            attachLocalTracks(pc);
+            await attachLocalTracks(pc);
         }
 
         // Send gathered ICE candidate immediately (trickle ICE)
@@ -679,6 +747,7 @@ export default function MeetingRoom() {
 
         pc.oniceconnectionstatechange = () => {
             console.log(`🧊 ICE State with ${targetSocketId}:`, pc.iceConnectionState);
+            setPeerIceStates((prev) => ({ ...prev, [targetSocketId]: pc.iceConnectionState }));
             const existingTimer = iceRestartTimersRef.current.get(targetSocketId);
             if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
                 if (existingTimer) {
@@ -709,7 +778,10 @@ export default function MeetingRoom() {
             console.log(`🔌 Connection state with ${targetSocketId}:`, pc.connectionState);
             if (pc.connectionState === "failed") {
                 console.warn(`Connection state failed with ${targetSocketId}, restarting ICE...`);
+                setPeerIceStates((prev) => ({ ...prev, [targetSocketId]: "failed" }));
                 restartIceForPeer(targetSocketId);
+            } else if (pc.connectionState === "connected") {
+                setPeerIceStates((prev) => ({ ...prev, [targetSocketId]: "connected" }));
             } else if (pc.connectionState === "closed") {
                 setRemoteStreams((prev) => {
                     const next = { ...prev };
@@ -746,8 +818,8 @@ export default function MeetingRoom() {
                 stream = await startCamera();
             }
 
-            const pc = createPeerConnection(peerSocketId);
-            attachLocalTracks(pc);
+            const pc = await createPeerConnection(peerSocketId, true);
+            await attachLocalTracks(pc);
 
             pc.getTransceivers().forEach((transceiver) => {
                 if (transceiver.direction !== "stopped") {
@@ -788,7 +860,7 @@ export default function MeetingRoom() {
                 stream = await startCamera();
             }
 
-            const pc = createPeerConnection(callerId, false);
+            const pc = await createPeerConnection(callerId, false);
 
             // Handle offer collision / glare gracefully using polite-peer rule
             if (pc.signalingState !== "stable") {
@@ -804,8 +876,8 @@ export default function MeetingRoom() {
             // 1. Set remote description from incoming offer first so transceivers match offer m-lines cleanly
             await pc.setRemoteDescription(new RTCSessionDescription(signal));
 
-            // 2. Attach local tracks to matched transceivers/senders
-            attachLocalTracks(pc);
+            // 2. Attach local tracks to matched transceivers/senders and await replaceTrack before creating answer
+            await attachLocalTracks(pc);
 
             // 3. Ensure transceiver direction is bidirectional sendrecv
             pc.getTransceivers().forEach((transceiver) => {
@@ -946,6 +1018,11 @@ export default function MeetingRoom() {
                 delete next[socketId];
                 return next;
             });
+            setPeerIceStates((prev) => {
+                const next = { ...prev };
+                delete next[socketId];
+                return next;
+            });
             setPeers((prev) => prev.filter((p) => p.socketId !== socketId));
             toast.success(`${name || "A participant"} left the call`);
         };
@@ -987,7 +1064,7 @@ export default function MeetingRoom() {
                     user: safeUser,
                     mediaState: {
                         micEnabled: micEnabledRef.current,
-                        camEnabled
+                        camEnabled: camEnabledRef.current
                     }
                 });
             }
@@ -1051,16 +1128,12 @@ export default function MeetingRoom() {
         setInLobby(false);
         isInMeetingRef.current = true;
 
-        // Ensure camera & mic stream is acquired BEFORE creating peer connections
+        // Ensure camera/mic stream and ICE config are acquired BEFORE creating peer connections
         let currentStream = localStreamRef.current;
         if (!currentStream) {
             currentStream = await startCamera();
         }
-
-        // Start continuous speech recognition directly from button click gesture
-        if (micEnabled) {
-            startSpeechRecognition();
-        }
+        await getIceConfiguration();
 
         const safeUser = user || {
             _id: "user_" + Date.now(),
@@ -1074,7 +1147,7 @@ export default function MeetingRoom() {
                 user: safeUser,
                 mediaState: {
                     micEnabled: micEnabledRef.current,
-                    camEnabled
+                    camEnabled: camEnabledRef.current
                 }
             });
         } else {
@@ -1165,19 +1238,27 @@ export default function MeetingRoom() {
                 }
             };
 
+            let recognitionStoppedByError = false;
+
             recognition.onerror = (event: any) => {
                 if (event.error !== "no-speech") {
                     console.warn("Speech recognition notice:", event.error);
                 }
-                if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+                if (
+                    event.error === "not-allowed" ||
+                    event.error === "service-not-allowed" ||
+                    event.error === "audio-capture" ||
+                    event.error === "aborted"
+                ) {
+                    recognitionStoppedByError = true;
                     setIsTranscribing(false);
                 }
             };
 
             recognition.onend = () => {
-                if (isInMeetingRef.current && micEnabledRef.current) {
+                if (!recognitionStoppedByError && isInMeetingRef.current && micEnabledRef.current && recognitionRef.current === recognition) {
                     setTimeout(() => {
-                        if (isInMeetingRef.current && micEnabledRef.current && recognitionRef.current) {
+                        if (isInMeetingRef.current && micEnabledRef.current && recognitionRef.current === recognition) {
                             try {
                                 recognition.start();
                                 setIsTranscribing(true);
@@ -1368,6 +1449,7 @@ export default function MeetingRoom() {
         if (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0) {
             const acquired = await ensureMediaTrack("video");
             if (acquired) {
+                camEnabledRef.current = true;
                 setCamEnabled(true);
                 emitMediaState(micEnabledRef.current, true);
                 toast.success("Camera enabled");
@@ -1379,6 +1461,7 @@ export default function MeetingRoom() {
         if (videoTrack) {
             const nextState = !camEnabled;
             videoTrack.enabled = nextState;
+            camEnabledRef.current = nextState;
             setCamEnabled(nextState);
             emitMediaState(micEnabledRef.current, nextState);
 
@@ -1392,6 +1475,7 @@ export default function MeetingRoom() {
         } else {
             const acquired = await ensureMediaTrack("video");
             if (acquired) {
+                camEnabledRef.current = true;
                 setCamEnabled(true);
                 emitMediaState(micEnabledRef.current, true);
                 toast.success("Camera enabled");
@@ -1564,6 +1648,7 @@ export default function MeetingRoom() {
         iceCandidatesQueue.current.clear();
         setRemoteStreams({});
         setPeerMediaStates({});
+        setPeerIceStates({});
         setPeers([]);
         if (socket.connected) {
             socket.disconnect();
@@ -1874,6 +1959,8 @@ export default function MeetingRoom() {
                                     peer={peer}
                                     stream={remoteStreams[peer.socketId]}
                                     mediaState={peerMediaStates[peer.socketId]}
+                                    iceState={peerIceStates[peer.socketId]}
+                                    onRetryConnection={restartIceForPeer}
                                 />
                             ))
                         ) : (

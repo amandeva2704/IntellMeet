@@ -115,6 +115,53 @@ app.get("/api/db-status", async (req, res) => {
     });
 });
 
+app.get("/api/ice-servers", async (req, res) => {
+    const iceServers = [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
+        { urls: "stun:stun2.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" }
+    ];
+
+    // 1. Dynamic Metered TURN credentials if configured
+    if (process.env.METERED_DOMAIN && process.env.METERED_API_KEY) {
+        try {
+            const domain = process.env.METERED_DOMAIN.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+            const apiKey = process.env.METERED_API_KEY.trim();
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 3000);
+            const response = await fetch(`https://${domain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`, {
+                signal: controller.signal
+            });
+            clearTimeout(timeout);
+            if (response.ok) {
+                const meteredServers = await response.json();
+                if (Array.isArray(meteredServers) && meteredServers.length > 0) {
+                    return res.json({ success: true, iceServers: [...iceServers, ...meteredServers], hasTurn: true });
+                }
+            }
+        } catch (err) {
+            console.warn("Metered TURN credential fetch notice:", err.message);
+        }
+    }
+
+    // 2. Static TURN server configuration if configured
+    const rawTurnUrl = process.env.TURN_URLS || process.env.TURN_URL;
+    if (rawTurnUrl) {
+        const urls = rawTurnUrl.split(",").map((u) => u.trim()).filter(Boolean);
+        if (urls.length > 0) {
+            iceServers.push({
+                urls,
+                username: process.env.TURN_USERNAME || undefined,
+                credential: process.env.TURN_CREDENTIAL || undefined
+            });
+            return res.json({ success: true, iceServers, hasTurn: true });
+        }
+    }
+
+    res.json({ success: true, iceServers, hasTurn: false });
+});
+
 app.get("/", (req, res) => {
     res.json({
         success: true,
