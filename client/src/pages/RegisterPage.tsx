@@ -34,7 +34,9 @@ export default function RegisterPage() {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!formData.fullName || !formData.email || !formData.password) {
+        const trimmedName = formData.fullName.trim();
+        const trimmedEmail = formData.email.trim();
+        if (!trimmedName || !trimmedEmail || !formData.password) {
             toast.error("Please fill in all fields");
             return;
         }
@@ -45,7 +47,7 @@ export default function RegisterPage() {
         }
 
         try {
-            await register(formData);
+            await register({ ...formData, fullName: trimmedName, email: trimmedEmail });
             toast.success("Account created and signed in successfully!");
             const target = redirectParam ? decodeURIComponent(redirectParam) : "/dashboard";
             navigate(target);

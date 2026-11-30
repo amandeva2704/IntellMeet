@@ -50,7 +50,7 @@ const startServer = async () => {
                 return next();
             }
             try {
-                const decoded = jwt.verify(token, process.env.JWT_SECRET);
+                const decoded = jwt.verify(token, process.env.JWT_SECRET || "intellmeet_secret_key");
                 const user = await User.findById(decoded.id).select("-password");
                 if (user) {
                     socket.user = user;
@@ -66,12 +66,14 @@ const startServer = async () => {
             console.log(`🔌 Socket connected: ${socket.id}`);
 
             // 1. Join room
-            socket.on("join-room", ({ roomId, user }) => {
+            socket.on("join-room", ({ roomId, user, mediaState }) => {
                 const cleanRoomId = normalizeRoomId(roomId);
                 const safeUser = user || { _id: socket.id, fullName: "Participant" };
+                const safeMediaState = mediaState || { micEnabled: true, camEnabled: true };
+                const alreadyInRoom = activeConnections.get(socket.id)?.roomId === cleanRoomId;
 
                 socket.join(cleanRoomId);
-                activeConnections.set(socket.id, { roomId: cleanRoomId, user: safeUser });
+                activeConnections.set(socket.id, { roomId: cleanRoomId, user: safeUser, mediaState: safeMediaState });
 
                 console.log(`👤 User "${safeUser.fullName}" (${safeUser._id}) joined room: ${cleanRoomId}`);
 
@@ -85,7 +87,8 @@ const startServer = async () => {
                             const clientData = activeConnections.get(clientId);
                             otherUserSockets.push({
                                 socketId: clientId,
-                                user: clientData ? clientData.user : { _id: clientId, fullName: "Peer" }
+                                user: clientData ? clientData.user : { _id: clientId, fullName: "Peer" },
+                                mediaState: clientData?.mediaState || { micEnabled: true, camEnabled: true }
                             });
                         }
                     }
@@ -94,10 +97,30 @@ const startServer = async () => {
                 // Tell the entering user who is already in the room
                 socket.emit("all-users", otherUserSockets);
 
-                // Notify other users that a new user connected
-                socket.to(cleanRoomId).emit("user-connected", {
+                // Notify other users only if this socket was not already registered in the room
+                if (!alreadyInRoom) {
+                    socket.to(cleanRoomId).emit("user-connected", {
+                        socketId: socket.id,
+                        user: safeUser,
+                        mediaState: safeMediaState
+                    });
+                }
+            });
+
+            // 1b. Media state sync (mic/camera mute/unmute status)
+            socket.on("media-state", ({ roomId, micEnabled, camEnabled }) => {
+                const cleanRoomId = normalizeRoomId(roomId);
+                const existing = activeConnections.get(socket.id);
+                const nextMediaState = {
+                    micEnabled: Boolean(micEnabled),
+                    camEnabled: Boolean(camEnabled)
+                };
+                if (existing) {
+                    existing.mediaState = nextMediaState;
+                }
+                socket.to(cleanRoomId).emit("peer-media-state", {
                     socketId: socket.id,
-                    user: safeUser
+                    ...nextMediaState
                 });
             });
 

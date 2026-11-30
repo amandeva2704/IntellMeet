@@ -2,6 +2,7 @@ const User = require("../model/User");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
+const { getConnectionStatus } = require("../config/db");
 
 // Check if database is connected
 const checkDBReady = (res) => {
@@ -145,8 +146,26 @@ exports.login = async (req, res) => {
         }
 
         if (!user) {
+            const connStatus = getConnectionStatus();
+            const isCloudFallback = Boolean(
+                connStatus.usingFallback &&
+                (process.env.RENDER || process.env.VERCEL || (process.env.NODE_ENV === "production" && process.env.USE_LOCAL_MONGO !== "true"))
+            );
+
+            if (isCloudFallback) {
+                return res.status(404).json({
+                    success: false,
+                    code: "EPHEMERAL_DB_RESET",
+                    isEphemeralFallback: true,
+                    atlasError: connStatus.atlasError || null,
+                    message: "User not found with this email. The server is currently using temporary local storage because the cloud database (MongoDB Atlas) could not be reached, so accounts reset when the server restarts. Please register again or configure a valid MONGO_URI."
+                });
+            }
+
             return res.status(404).json({
                 success: false,
+                code: "USER_NOT_FOUND",
+                isEphemeralFallback: false,
                 message: "User not found with this email"
             });
         }

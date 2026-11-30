@@ -180,7 +180,10 @@ export const useStore = create<AppState>((set, get) => ({
             return res.data;
         } catch (err: any) {
             set({ authLoading: false });
-            throw new Error(err.response?.data?.message || "Login failed");
+            const loginError: any = new Error(err.response?.data?.message || "Login failed");
+            loginError.code = err.response?.data?.code;
+            loginError.isEphemeralFallback = Boolean(err.response?.data?.isEphemeralFallback);
+            throw loginError;
         }
     },
 

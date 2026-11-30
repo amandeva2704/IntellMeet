@@ -95,48 +95,64 @@ const connectDB = async () => {
         return;
     }
 
-    // 2. Attempt connecting to configured MongoDB Atlas / Cloud database
+    // 2. Attempt connecting to configured MongoDB Atlas / Cloud database (with 1 retry on transient error)
     if (mongoUri) {
-        try {
-            console.log(`⏳ Connecting to MongoDB Atlas using ${selectedKey}...`);
-            const conn = await mongoose.connect(mongoUri, {
-                dbName: "intellmeet",
-                serverSelectionTimeoutMS: 10000 // Allow up to 10s for Atlas SRV/DNS & TLS handshake
-            });
+        const maxAttempts = 2;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                console.log(`⏳ Connecting to MongoDB Atlas using ${selectedKey} (attempt ${attempt}/${maxAttempts})...`);
+                const conn = await mongoose.connect(mongoUri, {
+                    dbName: "intellmeet",
+                    serverSelectionTimeoutMS: 10000 // Allow up to 10s for Atlas SRV/DNS & TLS handshake
+                });
 
-            await migrateLegacyData();
-            lastConnectionStatus.connectedToAtlas = true;
-            lastConnectionStatus.usingFallback = false;
-            lastConnectionStatus.atlasError = null;
+                await migrateLegacyData();
+                lastConnectionStatus.connectedToAtlas = true;
+                lastConnectionStatus.usingFallback = false;
+                lastConnectionStatus.atlasError = null;
 
-            console.log("==========================================");
-            console.log("✅ MongoDB Atlas Connected Successfully!");
-            console.log(`🌐 Host: ${conn.connection.host}`);
-            console.log(`📁 Database: ${conn.connection.name}`);
-            console.log("🎉 User accounts, workspaces, and meetings are permanently saved in the cloud!");
-            console.log("==========================================");
-            return;
-        } catch (err) {
-            lastConnectionStatus.atlasError = err.message;
-            lastConnectionStatus.connectedToAtlas = false;
+                console.log("==========================================");
+                console.log("✅ MongoDB Atlas Connected Successfully!");
+                console.log(`🌐 Host: ${conn.connection.host}`);
+                console.log(`📁 Database: ${conn.connection.name}`);
+                console.log("🎉 User accounts, workspaces, and meetings are permanently saved in the cloud!");
+                console.log("==========================================");
+                return;
+            } catch (err) {
+                lastConnectionStatus.atlasError = err.message;
+                lastConnectionStatus.connectedToAtlas = false;
 
-            console.warn("==========================================");
-            console.warn("⚠️ MongoDB Atlas connection failed:");
-            console.warn(`   Error message: ${err.message}`);
-            if (err.message.includes("ENOTFOUND") || err.message.includes("querySrv")) {
-                console.warn("   🔍 Cause: The cluster domain does not exist in DNS.");
-                console.warn("   💡 Fix: Log in to https://cloud.mongodb.com and:");
-                console.warn("      1. Check if your cluster is PAUSED. If so, click 'Resume'.");
-                console.warn("      2. If deleted or recreated, click 'Connect' -> 'Drivers' and copy the fresh connection string.");
-            } else if (err.message.includes("Authentication failed") || err.message.includes("bad auth")) {
-                console.warn("   🔍 Cause: Database username or password in connection URI is incorrect.");
-                console.warn("   💡 Fix: Verify your MongoDB Atlas database user and password.");
-            } else if (err.message.includes("timed out") || err.message.includes("ECONNREFUSED")) {
-                console.warn("   🔍 Cause: Network connection timed out.");
-                console.warn("   💡 Fix: In MongoDB Atlas -> Network Access, ensure IP Access List includes 0.0.0.0/0 (Allow access from anywhere).");
+                const isPermanentDnsOrAuth =
+                    err.message.includes("ENOTFOUND") ||
+                    err.message.includes("querySrv") ||
+                    err.message.includes("Authentication failed") ||
+                    err.message.includes("bad auth");
+
+                if (attempt < maxAttempts && !isPermanentDnsOrAuth) {
+                    console.warn(`⚠️ Atlas connection attempt ${attempt} failed (${err.message}). Retrying in 2s...`);
+                    await new Promise((r) => setTimeout(r, 2000));
+                    continue;
+                }
+
+                console.warn("==========================================");
+                console.warn("⚠️ MongoDB Atlas connection failed:");
+                console.warn(`   Error message: ${err.message}`);
+                if (err.message.includes("ENOTFOUND") || err.message.includes("querySrv")) {
+                    console.warn("   🔍 Cause: The cluster domain does not exist in DNS.");
+                    console.warn("   💡 Fix: Log in to https://cloud.mongodb.com and:");
+                    console.warn("      1. Check if your cluster is PAUSED. If so, click 'Resume'.");
+                    console.warn("      2. If deleted or recreated, click 'Connect' -> 'Drivers' and copy the fresh connection string.");
+                } else if (err.message.includes("Authentication failed") || err.message.includes("bad auth")) {
+                    console.warn("   🔍 Cause: Database username or password in connection URI is incorrect.");
+                    console.warn("   💡 Fix: Verify your MongoDB Atlas database user and password.");
+                } else if (err.message.includes("timed out") || err.message.includes("ECONNREFUSED")) {
+                    console.warn("   🔍 Cause: Network connection timed out.");
+                    console.warn("   💡 Fix: In MongoDB Atlas -> Network Access, ensure IP Access List includes 0.0.0.0/0 (Allow access from anywhere).");
+                }
+                console.warn("💡 Falling back to Local Persistent MongoDB...");
+                console.warn("==========================================");
+                break;
             }
-            console.warn("💡 Falling back to Local Persistent MongoDB...");
-            console.warn("==========================================");
         }
     } else {
         lastConnectionStatus.atlasError = "No valid cloud MongoDB URI found in environment variables (MONGO_URI or MONGODB_URI)";

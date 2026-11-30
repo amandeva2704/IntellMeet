@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useStore } from "../store/store";
-import { Video, Mail, Lock, Loader2, ArrowRight } from "lucide-react";
+import api from "../services/api";
+import { Video, Mail, Lock, Loader2, ArrowRight, AlertTriangle } from "lucide-react";
 import toast from "react-hot-toast";
 
 export default function LoginPage() {
@@ -11,10 +12,30 @@ export default function LoginPage() {
     const redirectUrl = searchParams.get("redirect") || "/dashboard";
 
     const [isSlow, setIsSlow] = useState(false);
+    const [ephemeralWarning, setEphemeralWarning] = useState<string | null>(null);
     const [formData, setFormData] = useState({
         email: "",
         password: ""
     });
+
+    React.useEffect(() => {
+        let mounted = true;
+        api.get("/db-status")
+            .then((res) => {
+                if (!mounted) return;
+                const data = res.data;
+                const isLocalClient = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+                if (!isLocalClient && data?.isLocalFallback && data?.diagnostics?.atlasError) {
+                    setEphemeralWarning(
+                        "Cloud database is disconnected (running on temporary storage that resets after inactivity). If your account was created earlier, please register again or restore the MongoDB Atlas URI."
+                    );
+                }
+            })
+            .catch(() => {});
+        return () => {
+            mounted = false;
+        };
+    }, []);
 
     React.useEffect(() => {
         let timer: any;
@@ -32,16 +53,20 @@ export default function LoginPage() {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!formData.email || !formData.password) {
+        const trimmedEmail = formData.email.trim();
+        if (!trimmedEmail || !formData.password) {
             toast.error("Please fill in all fields");
             return;
         }
 
         try {
-            await login(formData);
+            await login({ email: trimmedEmail, password: formData.password });
             toast.success("Logged in successfully!");
             navigate(redirectUrl);
         } catch (error: any) {
+            if (error?.isEphemeralFallback) {
+                setEphemeralWarning(error.message);
+            }
             toast.error(error.message || "Failed to log in");
         }
     };
@@ -60,6 +85,18 @@ export default function LoginPage() {
                     <h2 className="text-2xl font-bold tracking-tight">Welcome Back</h2>
                     <p className="text-neutral-400 text-sm mt-1.5">Sign in to your enterprise workspace</p>
                 </div>
+
+                {ephemeralWarning && (
+                    <div className="mb-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200 flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                            <p className="leading-relaxed">{ephemeralWarning}</p>
+                            <Link to="/register" className="inline-block text-amber-300 font-semibold underline hover:text-amber-200">
+                                Create an account now →
+                            </Link>
+                        </div>
+                    </div>
+                )}
 
                 <form onSubmit={handleSubmit} className="space-y-5">
                     <div>
